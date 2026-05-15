@@ -1,0 +1,957 @@
+---
+title: "Cluster analysis"
+output: html_document
+editor: source
+date: "`r Sys.time()`"
+---
+
+# Setup
+
+```{r setup, include=FALSE}
+gc()
+
+library(ggplot2)
+```
+
+## Settings
+
+```{r}
+# theme set
+theme_set(
+    theme_bw() +
+        theme(
+            aspect.ratio = 1,
+            legend.position = "bottom"
+        )
+)
+```
+
+## Source Functions
+
+```{r}
+# calculate mode
+source(here::here("code", "functions", "fxn_get_mode.R"))
+
+# creates k-means plot for visualisation
+source(here::here("code", "functions", "fxn_plot_kmeans.R"))
+
+# original psa dataset diagnostic script
+source(here::here("code", "functions", "fxn_data_diagnostic.R"))
+```
+
+## Read and Clean Data
+
+```{r}
+# panel dataset
+df_cmad <-
+    readxl::read_xlsx(
+        here::here(
+            "data",
+            "existing_data",
+            "Petersohn_et.al_CMA_Dataset_Version2.xlsx"
+        )
+    )
+```
+
+```{r}
+# merge and combine company lists
+df_cma_companies <-
+    sapply(
+        readxl::excel_sheets(
+            here::here(
+                "data",
+                "existing_data",
+                "Petersohn_et.al._CMA Company List.xlsx"
+            )
+        ),
+        simplify = FALSE,
+        USE.NAMES = TRUE,
+        function(X) {
+            readxl::read_excel(
+                here::here(
+                    "data",
+                    "existing_data",
+                    "Petersohn_et.al._CMA Company List.xlsx"
+                ),
+                sheet = X
+            )
+        }
+    ) |>
+    purrr::map(
+        ~ .x |>
+            dplyr::select(
+                name = Name,
+                AgID = Code,
+                company_origin = `Company Origin`,
+                owner_structure = `Owner Structure`,
+                cases = Cases,
+                links = Links
+            )
+    ) |>
+    data.table::rbindlist() |>
+    # filter missing values
+    dplyr::filter(!is.na(name)) |>
+    # there are 10 duplicated codenames, lets remove these
+    dplyr::group_by(AgID) |>
+    dplyr::mutate(duplicated = dplyr::row_number() - 1) |>
+    dplyr::filter(duplicated == 0) |>
+    dplyr::ungroup()
+```
+
+```{r}
+# save cleaned company list
+readr::write_rds(
+    x = df_cma_companies,
+    here::here("data", "ready_for_analysis", "df_cma_companies.rds")
+)
+```
+
+```{r}
+# read merge sheet
+df_psa_cmad_merge_sheet <-
+    readxl::read_xlsx(
+        here::here("data", "original_data", "psa_cmad_merge_sheet.xlsx")
+    )
+```
+
+```{r}
+# read in cluster data
+df_psa_clean <-
+    readr::read_rds(here::here("data", "original_data", "df_psa_clean.rds")) |>
+    dplyr::select(
+        psa_name,
+        employee,
+        same_country,
+        dplyr::contains("domain"),
+        -domain_none
+    )
+```
+
+# Merge Data
+
+```{r}
+# create comp, domcomp, forcomp from scratch
+df_cma_comp <- df_cmad |>
+    dplyr::group_by(YEAR, COWCCode) |>
+    dplyr::summarise(
+        comp_tb = length(na.omit(unique(AgID))),
+        forcomp_tb = length(na.omit(AgID)),
+        domcomp_tb = ifelse(CoOrCo == COWState, 1, 0)
+    ) |>
+    dplyr::summarise(
+        comp_tb = unique(comp_tb),
+        forcomp_tb = unique(forcomp_tb),
+        domcomp_tb = sum(domcomp_tb, na.rm = TRUE)
+    )
+
+# join back in
+df_cmad <-
+    dplyr::left_join(df_cmad, df_cma_comp, by = c("COWCCode", "YEAR"))
+
+# merge companies with main dataset
+df_cmad <-
+    dplyr::left_join(df_cmad, df_cma_companies, by = "AgID")
+
+# merge the merge sheet
+df_cma_merge <-
+    dplyr::left_join(
+        df_cmad,
+        df_psa_cmad_merge_sheet,
+        by = c("name" = "CMAD")
+    ) |>
+    dplyr::distinct(EchangeID, .keep_all = TRUE)
+
+# merge cluster data in with full cma data
+df_cma_full <-
+    dplyr::left_join(
+        df_cma_merge,
+        df_psa_clean,
+        by = c("PSA" = "psa_name")
+    ) |>
+    dplyr::distinct(EchangeID, .keep_all = TRUE) |>
+    dplyr::rename(cmad_name = name)
+```
+
+```{r}
+df_cmad_final <- df_cma_full |>
+    dplyr::mutate(
+        Serv = paste0("service_", Serv),
+        Serv = dplyr::if_else(Serv == "service_999", NA, Serv),
+        AgSt = paste0("type_", AgSt),
+        AgSt = dplyr::if_else(AgSt == "type_999", NA, AgSt)
+    ) |>
+    dplyr::mutate(value = 1) |>
+    tidyr::pivot_wider(
+        names_from = Serv,
+        values_from = value,
+        values_fill = 0
+    ) |>
+    dplyr::select(-service_NA, -`NA`) |>
+    dplyr::mutate(value = 1) |>
+    tidyr::pivot_wider(
+        names_from = AgSt,
+        values_from = value,
+        values_fill = 0
+    ) |>
+    dplyr::select(-`NA`) |>
+    dplyr::mutate(
+        n_services = rowSums(dplyr::across(dplyr::starts_with("service_"))),
+        n_domains = rowSums(dplyr::across(dplyr::starts_with("domain_")))
+    )
+```
+
+# Actor level clustering
+
+```{r}
+df_cmad_actor <-
+    df_cmad_final |>
+    dplyr::filter(!is.na(AgID) | !is.na(cmad_name), domain_land != -9) |>
+    dplyr::select(-type_1) |>
+    dplyr::group_by(AgID, cmad_name) |>
+    dplyr::summarise(
+        dplyr::across(
+            dplyr::matches("service|domain|type"),
+            ~ max(., na.rm = TRUE)
+        )
+    ) |>
+    dplyr::ungroup()
+
+df_cmad_actor_kmeans <-
+    df_cmad_actor |>
+    dplyr::select(dplyr::matches("service|domain|type")) |>
+    dplyr::mutate(
+        dplyr::across(
+            dplyr::everything(),
+            ~ scale(.)
+        )
+    )
+```
+
+```{r}
+# perform PCA
+pca_result <- prcomp(df_cmad_actor_kmeans)
+
+df_cmad_actor <- df_cmad_actor |>
+    dplyr::mutate(
+        pca_1_a = pca_result$x[, 1],
+        pca_2_a = pca_result$x[, 2]
+    ) |>
+    dplyr::select(AgID, cmad_name, pca_1_a, pca_2_a)
+```
+
+## K-means
+
+```{r}
+# two cluster model
+set.seed(1)
+two_clusters <-
+    kmeans(
+        df_cmad_actor_kmeans,
+        centers = 2,
+        nstart = 1000,
+        algorithm = "Hartigan-Wong"
+    )$cluster
+
+df_cmad_actor$two_clusters <- two_clusters
+
+table(df_cmad_actor$two_clusters)
+
+df_cmad_actor |>
+    ggplot(
+        mapping = aes(
+            x = pca_1_a,
+            y = pca_2_a,
+            color = factor(two_clusters),
+            shape = factor(two_clusters)
+        )
+    ) +
+    geom_point(
+        position = ggforce::position_jitternormal(
+            sd_x = 0.25,
+            sd_y = 0.25,
+            seed = 1
+        )
+    ) +
+    labs(
+        x = "Dimension 1",
+        y = "Dimension 2",
+        color = "Cluster",
+        shape = "Cluster"
+    ) +
+    scale_fill_grey() +
+    scale_color_grey()
+```
+
+## C-means
+
+```{r}
+set.seed(1)
+two_clusters_cmeans <- e1071::cmeans(
+    df_cmad_actor_kmeans,
+    centers = 2,
+    verbose = TRUE,
+    method = "ufcl"
+)$cluster
+
+df_cmad_actor$two_clusters_cmeans <- two_clusters_cmeans
+
+table(df_cmad_actor$two_clusters_cmeans)
+```
+
+## K-means++
+
+```{r}
+set.seed(10)
+two_clusters_plusplus <-
+    clustlearn::kmeans(
+        df_cmad_actor_kmeans,
+        centers = 2,
+        intialization = "kmeans++"
+    )$cluster
+
+df_cmad_actor$two_clusters_plusplus <- 3 - two_clusters_plusplus
+
+table(df_cmad_actor$two_clusters_plusplus)
+```
+
+## Hierarchical Clustering
+
+```{r}
+d <- dist(df_cmad_actor_kmeans, method = "euclidean")
+d_clus <- hclust(d, "ward.D2")
+two_clusters_hclust <- cutree(d_clus, k = 2)
+
+df_cmad_actor$two_clusters_hclust <- two_clusters_hclust
+
+table(df_cmad_actor$two_clusters_hclust)
+```
+
+# Performance Tests
+
+## Congruence of Clustering Methods
+
+```{r}
+# alluvial diagram
+methods <- c(
+    "two_clusters",
+    "two_clusters_cmeans",
+    "two_clusters_hclust",
+    "two_clusters_plusplus"
+)
+
+# count flows between methods
+flows <- df_cmad_actor |>
+    dplyr::group_by(dplyr::across(dplyr::all_of(methods))) |>
+    dplyr::summarise(n = dplyr::n(), .groups = "drop") |>
+    dplyr::mutate(dplyr::across(
+        dplyr::all_of(methods),
+        ~ dplyr::case_when(
+            .x == 1 ~ "PMC",
+            .x == 2 ~ "PSC"
+        )
+    ))
+
+vis_cor_alluvial <- ggplot(
+    flows,
+    aes(
+        axis1 = factor(two_clusters),
+        axis2 = factor(two_clusters_cmeans),
+        axis3 = factor(two_clusters_hclust),
+        axis4 = factor(two_clusters_plusplus),
+        y = n
+    )
+) +
+    ggalluvial::geom_alluvium(aes(fill = factor(two_clusters)), alpha = 0.7) +
+    ggalluvial::geom_stratum() +
+    geom_text(stat = ggalluvial::StatStratum, aes(label = after_stat(stratum))) +
+    scale_x_discrete(
+        limits = c("K-means", "C-means", "Hierarchical", "K-means++"),
+        expand = c(0.15, 0.05)
+    ) +
+    labs(y = "Count") +
+    scale_fill_grey() +
+    theme_bw() +
+    theme(legend.position = "none")
+vis_cor_alluvial
+
+ggsave(
+    plot = vis_cor_alluvial,
+    filename = here::here("exhibits", "figures", "vis_cor_alluvial.pdf")
+)
+```
+
+```{r}
+# heatmap
+ari_matrix <- matrix(
+    NA,
+    length(methods),
+    length(methods),
+    dimnames = list(methods, methods)
+)
+
+# calculate correlation matrix
+for (i in 1:length(methods)) {
+    for (j in 1:length(methods)) {
+        ari_matrix[i, j] <- mclust::adjustedRandIndex(
+            df_cmad_actor[[methods[i]]],
+            df_cmad_actor[[methods[j]]]
+        )
+    }
+}
+
+# convert to df for visualization
+ari_df <- as.data.frame(ari_matrix) |>
+    tibble::rownames_to_column("method1") |>
+    tidyr::pivot_longer(-method1, names_to = "method2", values_to = "ARI")
+
+# heatmap
+vis_cor_heatmap <- ggplot(ari_df, aes(x = method1, y = method2, fill = ARI)) +
+    geom_tile() +
+    geom_text(aes(label = sprintf("%.2f", ARI)), color = "white", size = 4) +
+    scale_fill_gradient2(
+        low = "grey80",
+        mid = "grey50",
+        high = "grey20",
+        midpoint = 0.5,
+        limits = c(0, 1)
+    ) +
+    labs(
+        x = NULL,
+        y = NULL
+    ) +
+    scale_x_discrete(
+        labels = c(
+            "two_clusters" = "K-Means",
+            "two_clusters_plusplus" = "K-Means++",
+            "two_clusters_cmeans" = "C-Means",
+            "two_clusters_hclust" = "Hierarchical"
+        )
+    ) +
+    scale_y_discrete(
+        labels = c(
+            "two_clusters" = "K-Means",
+            "two_clusters_plusplus" = "K-Means++",
+            "two_clusters_cmeans" = "C-Means",
+            "two_clusters_hclust" = "Hierarchical"
+        )
+    ) +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+vis_cor_heatmap
+
+ggsave(
+    plot = vis_cor_heatmap,
+    filename = here::here("exhibits", "figures", "vis_cor_heatmap.pdf")
+)
+```
+
+## Performance Metrics
+
+```{r}
+# gap statistic
+set.seed(1)
+vis_gap_stat <- factoextra::fviz_nbclust(
+    df_cmad_actor_kmeans,
+    kmeans,
+    method = "gap_stat"
+)
+
+ggsave(
+    plot = vis_gap_stat,
+    filename = here::here("exhibits", "figures", "vis_gap_stat.pdf")
+)
+```
+
+```{r}
+# silhouette
+set.seed(1)
+vis_silhouette <- factoextra::fviz_nbclust(
+    df_cmad_actor_kmeans,
+    kmeans,
+    method = "silhouette"
+)
+
+ggsave(
+    plot = vis_silhouette,
+    filename = here::here("exhibits", "figures", "vis_silhouette.pdf")
+)
+```
+
+```{r}
+# within-group sum of squares
+set.seed(1)
+vis_wss <- factoextra::fviz_nbclust(
+    df_cmad_actor_kmeans,
+    kmeans,
+    method = "wss"
+)
+
+ggsave(
+    plot = vis_wss,
+    filename = here::here("exhibits", "figures", "vis_wss.pdf")
+)
+```
+
+```{r}
+# factor loadings — separate plots for PC1 and PC2
+var_labels <- c(
+    "type_1" = "Structure: Individual/Group",
+    "type_2" = "Structure: Local Company",
+    "type_3" = "Structure: International Company",
+    "type_4" = "Structure: Unknown",
+    "domain_land" = "Domain: Land",
+    "domain_air" = "Domain: Air",
+    "domain_sea" = "Domain: Sea",
+    "domain_cyber" = "Domain: Cyber",
+    "n_domains" = "Number of Domains",
+    "service_1" = "Service: Combat Operations",
+    "service_2" = "Service: Military Consultancy",
+    "service_3" = "Service: Military Training",
+    "service_4" = "Service: Military Operational Support",
+    "service_5" = "Service: Military Logistics",
+    "service_6" = "Service: Intelligence",
+    "service_7" = "Service: Security",
+    "service_8" = "Service: Security Consultancy",
+    "service_9" = "Service: Security Training",
+    "service_10" = "Service: Security Logistics",
+    "service_11" = "Service: Reconstruction",
+    "n_services" = "Number of Services"
+)
+
+vis_loadings_pc1 <- factoextra::fviz_contrib(
+    pca_result,
+    axes = 1,
+    top = 10,
+    choice = "var",
+    barfill = "black",
+    fill = "black",
+    color = "grey50"
+) +
+scale_x_discrete(labels = var_labels) +
+ggtitle("Dimension 1")
+
+vis_loadings_pc2 <- factoextra::fviz_contrib(
+    pca_result,
+    axes = 2,
+    top = 10,
+    choice = "var",
+    barfill = "black",
+    fill = "black",
+    color = "grey50"
+) +
+scale_x_discrete(labels = var_labels) +
+ggtitle("Dimension 2")
+
+vis_loadings <- patchwork::wrap_plots(
+    vis_loadings_pc1,
+    vis_loadings_pc2,
+    ncol = 1
+)
+vis_loadings
+
+ggsave(
+    plot = vis_loadings,
+    filename = here::here("exhibits", "figures", "vis_loadings.pdf"),
+    height = 10,
+    width = 8
+)
+```
+
+```{r}
+# cluster dendrogram
+# res <- factoextra::hcut(df_cmad_actor_kmeans, k = 2, stand = TRUE)
+hc <- hclust(dist(df_cmad_actor_kmeans), method = "ward.D2")
+cluster_assignments <- cutree(hc, k = 3)
+
+set.seed(1)
+sampled_indices <- cluster_assignments |>
+    as.data.frame() |>
+    dplyr::mutate(id = rownames(df_cmad_actor_kmeans)) |>
+    dplyr::group_by(cluster_assignments) |>
+    dplyr::sample_n(10) |>
+    dplyr::pull(id) |>
+    as.numeric()
+
+sampled_data <- df_cmad_actor_kmeans[sampled_indices, ]
+vec_names <- NA
+for (i in 1:nrow(sampled_data)) {
+    if (is.na(df_cmad_actor$cmad_name[sampled_indices][i])) {
+        vec_names[i] <- paste0("NA_", i)
+    } else {
+        vec_names[i] <- df_cmad_actor$cmad_name[sampled_indices][i]
+    }
+}
+rownames(sampled_data) <- vec_names
+
+hc_sampled <- hclust(dist(sampled_data), method = "ward.D2")
+
+vis_clust_dend <- factoextra::fviz_dend(
+    hc_sampled,
+    k = 3,
+    cex = 0.5,
+    main = " ",
+    k_colors = c("#000000", "#555555", "#777777", "#AAAAAA", "#d5d5d5")
+)
+vis_clust_dend
+
+ggsave(
+    plot = vis_clust_dend,
+    filename = here::here("exhibits", "figures", "vis_clust_dend.pdf"),
+    device = cairo_pdf,
+    height = 8,
+    width = 7
+)
+```
+
+# Alternative Number of Clusters
+
+```{r}
+# three cluster model
+set.seed(1)
+three_clusters <-
+    kmeans(df_cmad_actor_kmeans, centers = 3, nstart = 1000)$cluster
+
+df_cmad_actor$three_clusters <- three_clusters
+
+table(df_cmad_actor$three_clusters)
+```
+
+```{r}
+set.seed(1)
+four_clusters <-
+    kmeans(df_cmad_actor_kmeans, centers = 4, nstart = 1000)$cluster
+
+df_cmad_actor$four_clusters <- four_clusters
+
+table(df_cmad_actor$four_clusters)
+```
+
+```{r}
+set.seed(1)
+five_clusters <-
+    kmeans(df_cmad_actor_kmeans, centers = 5, nstart = 1000)$cluster
+
+df_cmad_actor$five_clusters <- five_clusters
+
+table(df_cmad_actor$five_clusters)
+```
+
+```{r}
+# merge cluster data with original data frame
+if (is.null(df_cmad_final$two_clusters) == TRUE) {
+    df_cmad_final <-
+        dplyr::left_join(
+            df_cmad_final,
+            df_cmad_actor,
+            by = c("AgID", "cmad_name")
+        )
+}
+```
+
+```{r}
+# save fully merged data
+readr::write_rds(
+    x = df_cmad_final,
+    here::here("data", "ready_for_analysis", "df_cma_full.rds")
+)
+```
+
+```{r}
+# explore specific groups
+df_cmad_actor_groups <-
+    dplyr::bind_cols(
+        df_cmad_actor_kmeans,
+        cluster = df_cmad_actor$three_clusters
+    ) |>
+    dplyr::group_by(cluster) |>
+    dplyr::summarise(dplyr::across(
+        dplyr::everything(),
+        ~ round(mean(.x, na.rm = TRUE), 2)
+    )) |>
+    tidyr::pivot_longer(cols = -cluster) |>
+    tidyr::pivot_wider(names_from = cluster, values_from = value)
+```
+
+```{r}
+# save group-level statistics data
+readr::write_rds(
+    df_cmad_actor_groups,
+    here::here("data", "original_data", "df_cmad_kmeans_clusters.rds")
+)
+```
+
+# Visualize Clusters
+
+```{r}
+# create labels for plotting
+df_cmad_labels <- df_cmad_actor |>
+    tidyr::pivot_longer(cols = c("two_clusters", "three_clusters")) |>
+    dplyr::filter(!is.na(value)) |>
+    dplyr::mutate(
+        name = dplyr::case_when(
+            name == "two_clusters" ~ "a_two_clusters",
+            name == "three_clusters" ~ "b_three_clusters"
+        )
+    ) |>
+    dplyr::group_by(name, value) |>
+    dplyr::summarise(
+        pca_1_a = mean(pca_1_a),
+        pca_2_a = mean(pca_2_a)
+    ) |>
+    dplyr::mutate(
+        value = dplyr::case_when(
+            value == 1 ~ "Private military",
+            value == 2 ~ "Private security",
+            value == 3 ~ "Mercenary"
+            # value == 1 ~ "1",
+            # value == 2 ~ "2",
+            # value == 3 ~ "3",
+            # value == 4 ~ "4"
+        )
+    )
+
+ftable(df_cmad_actor$two_clusters, df_cmad_actor$three_clusters)
+```
+
+```{r}
+# simple plot using convex hull approach
+vis_kmeans_simple <- df_cmad_actor |>
+    tidyr::pivot_longer(cols = c("two_clusters", "three_clusters")) |>
+    dplyr::filter(!is.na(value), !is.na(name)) |>
+    dplyr::mutate(
+        name = dplyr::case_when(
+            name == "two_clusters" ~ "a_two_clusters",
+            name == "three_clusters" ~ "b_three_clusters"
+        )
+    ) |>
+    ggplot(
+        mapping = aes(
+            x = pca_1_a,
+            y = pca_2_a,
+            color = factor(value),
+            linetype = factor(value),
+            shape = factor(value)
+        )
+    ) +
+    ggrepel::geom_text_repel(
+        min.segment.length = 0,
+        data = df_cmad_labels,
+        mapping = aes(
+            x = pca_1_a,
+            y = pca_2_a,
+            label = value
+        ),
+        color = "black",
+        position = position_dodge(width = 4)
+    ) +
+    ggConvexHull::geom_convexhull(alpha = 0.1, show.legend = FALSE) +
+    facet_wrap(
+        . ~ name,
+        labeller = as_labeller(c(
+            "a_two_clusters" = "Panel A: Two Clusters",
+            "b_three_clusters" = "Panel B: Three Clusters"
+        ))
+    ) +
+    labs(
+        x = "Dimension 1",
+        y = "Dimension 2",
+        color = "Cluster",
+        shape = "Cluster",
+        linetype = "Cluster"
+    ) +
+    scale_color_grey()
+vis_kmeans_simple
+
+ggsave(
+    plot = vis_kmeans_simple,
+    filename = here::here("exhibits", "figures", "vis_kmeans_simple.pdf"),
+    device = cairo_pdf,
+    width = 8,
+    height = 7
+)
+```
+
+```{r}
+# all cluster
+vis_kmeans_all <- df_cmad_actor |>
+    tidyr::pivot_longer(
+        cols = dplyr::matches(
+            "two_clusters|three_clusters|four_clusters|five_clusters"
+        )
+    ) |>
+    dplyr::filter(
+        !is.na(value),
+        !stringr::str_detect(name, "_cmeans|_plusplus|_hclust")
+    ) |>
+    dplyr::mutate(
+        name = dplyr::case_when(
+            name == "two_clusters" ~ "a_two_clusters",
+            name == "three_clusters" ~ "b_three_clusters",
+            name == "four_clusters" ~ "c_four_clusters",
+            name == "five_clusters" ~ "d_five_clusters"
+        )
+    ) |>
+    ggplot(
+        mapping = aes(
+            x = pca_1_a,
+            y = pca_2_a,
+            color = factor(value),
+            linetype = factor(value),
+            shape = factor(value)
+        )
+    ) +
+    geom_point(
+        position = ggforce::position_jitternormal(
+            sd_x = 0.25,
+            sd_y = 0.25,
+            seed = 1
+        ),
+        alpha = 0.8
+    ) +
+    facet_wrap(
+        . ~ name,
+        labeller = as_labeller(c(
+            "a_two_clusters" = "Two Clusters",
+            "b_three_clusters" = "Three Clusters",
+            "c_four_clusters" = "Four Clusters",
+            "d_five_clusters" = "Five Clusters"
+        ))
+    ) +
+    labs(
+        x = "Dimension 1",
+        y = "Dimension 2",
+        color = "Cluster",
+        shape = "Cluster"
+    ) +
+    scale_fill_grey() +
+    scale_color_grey() +
+    theme(text = element_text(size = 18))
+vis_kmeans_all
+
+ggsave(
+    plot = vis_kmeans_all,
+    filename = here::here("exhibits", "figures", "vis_kmeans_all.pdf"),
+    device = cairo_pdf
+)
+```
+
+## Statistics
+
+```{r}
+# difference in means across cluster specifications
+vec_bal_vars <- variable.names(df_cmad_actor_kmeans)
+
+mod_psa_balance <-
+    lapply(X = seq_along(vec_bal_vars), FUN = function(x) {
+        # run regression
+        reg <- fixest::feols(
+            fml = as.formula(paste0(
+                vec_bal_vars[x],
+                "~ factor(three_clusters)"
+            )),
+            data = df_cmad_final
+        )
+        # store regression output
+        out <- data.frame(
+            "cluster" = 2:3,
+            "variable" = vec_bal_vars[x],
+            "coef" = round(
+                reg$coefficients[2:max(length(reg$coefficients))],
+                2
+            ),
+            "se" = round(reg$se[2:max(length(reg$se))], 2)
+        )
+    }) |>
+    dplyr::bind_rows()
+
+# 90% and 95% confidence intervals
+interval_1 <-
+    -qnorm((1 - 0.9) / 2) # 90% multiplier
+
+interval_2 <-
+    -qnorm((1 - 0.95) / 2) # 95% multiplier
+
+vis_psa_balance <- mod_psa_balance |>
+    dplyr::mutate(
+        variable = dplyr::case_when(
+            variable == "type_1" ~ "Structure: Individual/Group",
+            variable == "type_2" ~ "Structure: Local Company",
+            variable == "type_3" ~ "Structure: International Company",
+            variable == "type_4" ~ "Structure: Unknown",
+            variable == "domain_land" ~ "Domain: Land",
+            variable == "domain_air" ~ "Domain: Air",
+            variable == "domain_sea" ~ "Domain: Sea",
+            variable == "domain_cyber" ~ "Domain: Cyber",
+            variable == "n_domains" ~ "Number of Domains",
+            variable == "service_1" ~ "Service: Combat operations",
+            variable == "service_2" ~ "Service: Military Consultancy",
+            variable == "service_3" ~ "Service: Military Training",
+            variable == "service_4" ~ "Service: Military Operational Support",
+            variable == "service_5" ~ "Service: Military Logistics",
+            variable == "service_6" ~ "Service: Intelligence",
+            variable == "service_7" ~ "Service: Security",
+            variable == "service_8" ~ "Service: Security Consultancy",
+            variable == "service_9" ~ "Service: Security Training",
+            variable == "service_10" ~ "Service: Security Logistics",
+            variable == "service_11" ~ "Service: Reconstruction",
+            variable == "n_services" ~ "Number of Services",
+        )
+    ) |>
+    ggplot(mapping = aes(color = factor(cluster))) +
+    geom_linerange(
+        mapping = aes(
+            x = variable,
+            ymin = coef - se * interval_1,
+            ymax = coef + se * interval_1
+        ),
+        lwd = 1,
+        position = position_dodge(
+            width = 1 / 2
+        )
+    ) +
+    geom_pointrange(
+        mapping = aes(
+            x = variable,
+            y = coef,
+            ymin = coef - se * interval_2,
+            ymax = coef + se * interval_2
+        ),
+        lwd = 1 / 2,
+        position = position_dodge(
+            width = 1 / 2
+        ),
+        shape = 21,
+        fill = "white"
+    ) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_color_grey() +
+    scale_x_discrete(
+        labels = c(
+            "service_sec_train" = "Security Training"
+        )
+    ) +
+    coord_flip() +
+    labs(
+        x = "",
+        y = "Point Estimate",
+        color = "Cluster",
+        caption = "Base category is cluster 1."
+    )
+vis_psa_balance
+
+ggsave(
+    plot = vis_psa_balance,
+    filename = here::here("exhibits", "figures", "vis_pmsc_balance.pdf"),
+    device = cairo_pdf,
+    width = 8,
+    height = 7
+)
+```
+
+# Close session
+
+```{r}
+# session info
+sessionInfo()
+```
+

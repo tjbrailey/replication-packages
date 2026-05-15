@@ -1,0 +1,764 @@
+---
+title: "Reanalysis"
+output: html_document
+editor: source
+date: "`r Sys.time()`"
+---
+
+```{r}
+library(ggplot2)
+
+theme_set(
+    theme_classic() +
+        theme(
+            text = element_text(size = 18),
+            legend.position = "bottom",
+            aspect.ratio = 1
+        )
+)
+```
+
+# Reanalysis of existing work
+
+## Confirm variable construction
+
+```{r}
+# full cmad dataset
+df_cma1 <-
+    readr::read_rds(
+        here::here("data", "ready_for_analysis", "df_cma_full.rds")
+    )
+
+# cmad a&r subset
+df_cma2 <-
+    readr::read_rds(
+        here::here("data", "ready_for_analysis", "df_cma_ar.rds")
+    )
+```
+
+```{r}
+source(here::here("code", "functions", "fxn_get_mode.R"))
+source(here::here("code", "functions", "fxn_cox.r"))
+source(here::here("code", "functions", "fxn_cox_imp.r"))
+```
+
+## Petersohn et al. (2022)
+
+```{r}
+df_cma1 <- df_cma1 |>
+    dplyr::mutate(
+        cluster_basic = dplyr::case_when(
+            three_clusters %in% c(1, 3) ~ 1,
+            three_clusters == 2 ~ 0
+        ),
+        n_services = rowSums(dplyr::across(dplyr::starts_with("service_"))),
+        cluster_basic2 = dplyr::if_else(
+            n_services == 1,
+            0, # 0 = psc
+            1 # 1 = pmc
+        )
+    )
+
+table(df_cma1$two_clusters)
+table(df_cma1$three_clusters)
+table(df_cma1$cluster_basic)
+table(df_cma1$cluster_basic2)
+
+# create country-year-actor level dataset
+df_cmad_psa <- df_cma1 |>
+    dplyr::distinct(
+        Ccode = COWCCode,
+        Year = YEAR,
+        cmad_name,
+        cluster_basic
+    ) |>
+    dplyr::filter(!is.na(cmad_name))
+
+# look at distribution of clusters
+table(df_cmad_psa$cluster_basic)
+
+# create country-year level actor variables
+df_cmad_psa <- df_cmad_psa |>
+    dplyr::group_by(Ccode, Year) |>
+    dplyr::mutate(
+        n_pmsc = dplyr::n(),
+    ) |>
+    fastDummies::dummy_cols("cluster_basic") |>
+    dplyr::group_by(Ccode, Year) |>
+    dplyr::summarise(
+        n_pmsc = max(n_pmsc, na.rm = TRUE),
+        cluster_basic_0 = sum(cluster_basic_0, na.rm = TRUE),
+        cluster_basic_1 = sum(cluster_basic_1, na.rm = TRUE)
+    )
+
+vec_psa_vars <- c(
+    "n_pmsc",
+    "cluster_basic_0",
+    "cluster_basic_1"
+)
+
+# join psa dataset to main df
+df_cma2 <-
+    dplyr::left_join(df_cma2, df_cmad_psa) |>
+    dplyr::mutate(
+        dplyr::across(
+            dplyr::all_of(vec_psa_vars),
+            ~ ifelse(is.na(.x), 0, .x)
+        )
+    )
+```
+
+```{r}
+# calculate competition variables
+df_cma1_psa_comp <- df_cma1 |>
+    dplyr::group_by(YEAR, cluster_basic, COWState, COWCCode) |>
+    dplyr::mutate(
+        domcomp = as.numeric(CoOrCo == COWState),
+        forcomp = as.numeric(CoOrCo != COWState),
+        gov_hired = dplyr::case_when(
+            Cons %in% c(1:2, 4, 7:9) ~ 1,
+            Cons %in% c(3, 5:6) ~ 0,
+            Cons == 999 ~ NA_real_,
+        ),
+        opp_hired = dplyr::case_when(
+            Cons %in% c(1:2, 4, 7:9) ~ 0,
+            Cons %in% c(3, 5:6) ~ 1,
+            Cons == 999 ~ NA_real_,
+        ),
+    ) |>
+    dplyr::summarise(
+        comp = length(unique(cmad_name)),
+        domcomp = sum(domcomp, na.rm = TRUE),
+        forcomp = sum(forcomp, na.rm = TRUE),
+        gov_hired = sum(gov_hired, na.rm = TRUE),
+        opp_hired = sum(opp_hired, na.rm = TRUE)
+    ) |>
+    dplyr::group_by(YEAR, cluster_basic, COWState, COWCCode) |>
+    # cluster_basic as NA refers to what Petersohn et al. call mercenaries; recoded to 2
+    dplyr::mutate(
+        cluster_basic = ifelse(is.na(cluster_basic), 2, cluster_basic)
+    ) |>
+    tidyr::pivot_wider(
+        id_cols = c(YEAR, COWState, COWCCode),
+        names_from = cluster_basic,
+        values_from = c(domcomp, forcomp, gov_hired, opp_hired)
+    ) |>
+    dplyr::rename(
+        Year = YEAR,
+        Ccode = COWCCode
+    ) |>
+    dplyr::mutate(
+        dplyr::across(
+            where(is.numeric),
+            ~ ifelse(is.na(.x), 0, .x)
+        )
+    ) |>
+    dplyr::mutate(
+        domcomp_1 = domcomp_1 + domcomp_2,
+        forcomp_1 = forcomp_1 + forcomp_2
+    )
+
+table(df_cma1_psa_comp$domcomp_0)
+table(df_cma1_psa_comp$domcomp_1)
+table(df_cma1_psa_comp$domcomp_2)
+
+table(df_cma1_psa_comp$forcomp_0)
+table(df_cma1_psa_comp$forcomp_1)
+table(df_cma1_psa_comp$forcomp_2)
+
+df_cma2 <-
+    dplyr::left_join(df_cma2, df_cma1_psa_comp) |>
+    dplyr::mutate(
+        dplyr::across(
+            dplyr::matches("domcomp_|forcomp_|gov_hired_|opp_hired_"),
+            ~ ifelse(is.na(.x), 0, .x)
+        )
+    )
+
+df_cma_tb_vars <- df_cma1 |>
+    dplyr::distinct(Ccode = COWCCode, Year = YEAR, comp_tb, forcomp_tb, domcomp_tb)
+
+df_cma2 <- dplyr::left_join(df_cma2, df_cma_tb_vars, by = c("Ccode", "Year"))
+```
+
+```{r}
+# correlation between Comp and psa (should be very high)
+cor(df_cma2$n_pmsc, df_cma2$Comp)
+```
+
+### Replication of Petersohn et al. (2022)
+
+```{r}
+cmad_rep_1 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            GovAll +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+cmad_rep_2 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            OppAll +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+cmad_rep_3 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            GovMerc +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+cmad_rep_4 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            OppMerc +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+cmad_rep_5 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            GovAll +
+            OppAll +
+            GovMerc +
+            OppMerc +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+cmad_rep_6 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            Comp +
+            ForComp +
+            DomComp +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+# see if manually constructed variables change point estimates meaningfully
+cmad_rep_7 <-
+    survival::coxph(
+        survival::Surv(Duration, Termination) ~
+            lnGDPCapita +
+            EthnicWar +
+            IntensityLevel +
+            lnElev +
+            Polity +
+            lnPropF +
+            lnPop +
+            LnEthnic +
+            SupReb +
+            SupGov +
+            comp_tb +
+            forcomp_tb +
+            domcomp_tb +
+            tt(lnGDPCapita) +
+            tt(EthnicWar) +
+            tt(IntensityLevel) +
+            tt(Polity) +
+            tt(LnEthnic) +
+            tt(SupReb),
+        tt = function(x, t, ...) {
+            x * t
+        },
+        data = df_cma2,
+        robust = TRUE
+    )
+
+modelsummary::modelsummary(
+    models = list(
+        cmad_rep_1,
+        cmad_rep_2,
+        cmad_rep_3,
+        cmad_rep_4,
+        cmad_rep_5,
+        cmad_rep_6,
+        cmad_rep_7
+    ),
+    exponentiate = TRUE,
+    stars = TRUE
+)
+
+cmad_replication_models <-
+    list(
+        cmad_rep_1,
+        cmad_rep_2,
+        cmad_rep_3,
+        cmad_rep_4,
+        cmad_rep_5,
+        cmad_rep_6
+    )
+
+readr::write_rds(
+    cmad_replication_models,
+    here::here("data", "ready_for_analysis", "cmad_replication_models.rds")
+)
+```
+
+### Inclusion of PSA variables
+
+```{r} 
+cmad_reest_1 <- fxn_cox(iv = "gov_hired_0")
+cmad_reest_2 <- fxn_cox(iv = "gov_hired_1")
+cmad_reest_3 <- fxn_cox(iv = "opp_hired_0")
+cmad_reest_4 <- fxn_cox(iv = "opp_hired_1")
+cmad_reest_5 <- fxn_cox(
+    iv = c(
+        "gov_hired_0",
+        "opp_hired_0",
+        "gov_hired_1",
+        "opp_hired_1",
+        "GovMerc",
+        "OppMerc"
+    )
+)
+cmad_reest_6 <- fxn_cox(iv = c("forcomp_0", "forcomp_1"))
+cmad_reest_7 <- fxn_cox(iv = c("domcomp_0", "domcomp_1"))
+
+# get a quick tabulation
+modelsummary::modelsummary(
+    models = list(
+        cmad_reest_1,
+        cmad_reest_2,
+        cmad_reest_3,
+        cmad_reest_4,
+        cmad_reest_5,
+        cmad_reest_6,
+        cmad_reest_7
+    ),
+    exponentiate = TRUE,
+    stars = TRUE,
+    output = "flextable"
+)
+```
+
+```{r}
+# store models
+cmad_reestimation_models <-
+    list(
+        cmad_reest_1,
+        cmad_reest_2,
+        cmad_reest_3,
+        cmad_reest_4,
+        cmad_reest_5,
+        cmad_reest_6,
+        cmad_reest_7
+    )
+
+# save models
+readr::write_rds(
+    cmad_reestimation_models,
+    here::here("data", "ready_for_analysis", "cmad_reestimation_models.rds")
+)
+```
+
+### Multiple Imputation
+
+```{r}
+# create dataset for multiple imputation
+df_cma2_sub <- dplyr::select(
+    df_cma2,
+    Termination,
+    Duration,
+    Year,
+    Location,
+    lnGDPCapita,
+    EthnicWar,
+    IntensityLevel,
+    lnElev,
+    Polity,
+    lnPropF,
+    lnPop,
+    LnEthnic,
+    SupReb,
+    SupGov,
+    GovMerc,
+    OppMerc,
+    dplyr::starts_with("gov_hired"),
+    dplyr::starts_with("opp_hired"),
+    dplyr::matches("^domcomp_[01]$"),
+    dplyr::matches("^forcomp_[01]$"),
+    n_pmsc
+) |>
+    as.data.frame()
+
+set.seed(1)
+df_cma2_imp <- Amelia::amelia(
+    x = df_cma2_sub,
+    m = 20,
+    ts = "Year",
+    cs = "Location"
+)
+
+all_imputations <- dplyr::bind_rows(
+    unclass(df_cma2_imp$imputations),
+    .id = "m"
+) |>
+    dplyr::group_by(m) |>
+    tidyr::nest()
+```
+
+```{r}
+cmad_reest_imp_1 <- fxn_cox_imp(
+    iv = "gov_hired_0",
+    model_name = "PMSC Competition (Government)"
+)
+cmad_reest_imp_2 <- fxn_cox_imp(
+    iv = "gov_hired_1",
+    model_name = "PMSC Competition (Rebel)"
+)
+cmad_reest_imp_3 <- fxn_cox_imp(
+    iv = "opp_hired_0",
+    model_name = "Mercenaries (Government)"
+)
+cmad_reest_imp_4 <- fxn_cox_imp(
+    iv = "opp_hired_1",
+    model_name = "Mercenaries (Rebel)"
+)
+cmad_reest_imp_5 <- fxn_cox_imp(
+    iv = c(
+        "gov_hired_0",
+        "opp_hired_0",
+        "gov_hired_1",
+        "opp_hired_1",
+        "GovMerc",
+        "OppMerc"
+    ),
+    model_name = "Competition (All)"
+)
+cmad_reest_imp_6 <- fxn_cox_imp(
+    iv = c("forcomp_0", "forcomp_1"),
+    model_name = "Foreign Competition"
+)
+cmad_reest_imp_7 <- fxn_cox_imp(
+    iv = c("domcomp_0", "domcomp_1"),
+    model_name = "Domestic Competition"
+)
+
+cmad_reest_imp <- dplyr::bind_rows(
+    cmad_reest_imp_1,
+    cmad_reest_imp_2,
+    cmad_reest_imp_3,
+    cmad_reest_imp_4,
+    cmad_reest_imp_5,
+    cmad_reest_imp_6,
+    cmad_reest_imp_7
+)
+```
+
+```{r}
+vis_cmad_reest_imp <- cmad_reest_imp |>
+    dplyr::filter(
+        term %in%
+            c(
+                "gov_hired_0",
+                "gov_hired_1",
+                "opp_hired_0",
+                "opp_hired_1",
+                "GovMerc",
+                "OppMerc",
+                "forcomp_0",
+                "forcomp_1",
+                "domcomp_0",
+                "domcomp_1"
+            ),
+            model %in% c(
+                "Competition (All)", 
+                "Foreign Competition",
+                "Domestic Competition")
+    ) |>
+    ggplot(mapping = aes(x = estimate, y = term)) +
+    geom_pointrange(
+        mapping = aes(
+            xmin = estimate - 1.96 * std.error,
+            xmax = estimate + 1.96 * std.error
+        )
+    ) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    scale_y_discrete(
+        labels = c(
+            "gov_hired_0" = "Gov't-Hired PSCs",
+            "opp_hired_0" = "Rebel-Hired PSCs",
+            "gov_hired_1" = "Gov't-Hired PMCs",
+            "opp_hired_1" = "Rebel-Hired PMCs",
+            "GovMerc" = "Gov't-Hired Mercenaries",
+            "OppMerc" = "Rebel-Hired Mercenaries",
+            "forcomp_0" = "Foreign Comp: PSCs",
+            "forcomp_1" = "Foreign Comp: PMCs",
+            "domcomp_0" = "Domestic Comp: PSCs",
+            "domcomp_1" = "Domestic Comp: PMCs"
+        )
+    ) +
+    facet_wrap(
+        . ~ model,
+        scales = "free_y", ncol = 1,
+        labeller = label_wrap_gen(width = 10)
+    ) +
+    labs(x = "Point Estimate", y = "Coefficient") +
+    theme_bw(base_size = 9)
+vis_cmad_reest_imp
+
+ggsave(
+    plot = vis_cmad_reest_imp,
+    filename = here::here("exhibits", "figures", "vis_cmad_reest_imp.pdf"),
+    width = 5,
+    height = 5.5
+)
+```
+
+### Predicted Probabilities
+
+```{r}
+fxn_pred_prob <- function(model_iv, vary_iv, vary_vals, facet_label) {
+
+    base_row <- data.frame(
+        lnGDPCapita    = mean(df_cma2$lnGDPCapita,    na.rm = TRUE),
+        EthnicWar      = mean(df_cma2$EthnicWar,      na.rm = TRUE),
+        IntensityLevel = mean(df_cma2$IntensityLevel,  na.rm = TRUE),
+        lnElev         = mean(df_cma2$lnElev,          na.rm = TRUE),
+        Polity         = mean(df_cma2$Polity,          na.rm = TRUE),
+        lnPropF        = mean(df_cma2$lnPropF,         na.rm = TRUE),
+        lnPop          = mean(df_cma2$lnPop,           na.rm = TRUE),
+        LnEthnic       = mean(df_cma2$LnEthnic,        na.rm = TRUE),
+        SupReb         = mean(df_cma2$SupReb,          na.rm = TRUE),
+        SupGov         = mean(df_cma2$SupGov,          na.rm = TRUE),
+        n_pmsc         = mean(df_cma2$n_pmsc,          na.rm = TRUE)
+    )
+
+    # set all model IVs to their mean, then override the focal IV
+    for (iv in model_iv) {
+        base_row[[iv]] <- mean(df_cma2[[iv]], na.rm = TRUE)
+    }
+
+    new_data <- base_row[rep(1, length(vary_vals)), ]
+    new_data[[vary_iv]] <- vary_vals
+    rownames(new_data) <- NULL
+
+    mod <- fxn_cox_no_tt(iv = model_iv)
+
+    purrr::map_dfr(
+        seq_along(vary_vals),
+        function(i) {
+            nd           <- base_row
+            nd[[vary_iv]] <- vary_vals[i]
+            sf           <- survival::survfit(mod, newdata = nd)
+            broom::tidy(sf) |>
+                dplyr::mutate(
+                    strata = paste0(vary_iv, " = ", vary_vals[i]),
+                    facet  = facet_label
+                )
+        }
+    ) |>
+        dplyr::mutate(strata = factor(strata, levels = paste0(vary_iv, " = ", vary_vals)))
+}
+
+pred_specs <- list(
+    list(
+        model_iv    = c("gov_hired_0", "opp_hired_0", "gov_hired_1",
+                        "opp_hired_1", "GovMerc", "OppMerc"),
+        vary_iv     = "gov_hired_0",
+        vary_vals   = c(0, 5, 10),
+        facet_label = "All Actor Presence\n(Gov't-Hired PSCs)"
+    ),
+    list(
+        model_iv    = c("forcomp_0", "forcomp_1"),
+        vary_iv     = "forcomp_0",
+        vary_vals   = c(0, 5, 10),
+        facet_label = "Foreign Competition\n(PSCs)"
+    ),
+    list(
+        model_iv    = c("domcomp_0", "domcomp_1"),
+        vary_iv     = "domcomp_0",
+        vary_vals   = c(0, 5, 10),
+        facet_label = "Domestic Competition\n(PSCs)"
+    )
+)
+
+pred_data <- purrr::map_dfr(
+    pred_specs,
+    ~ fxn_pred_prob(
+        model_iv    = .x$model_iv,
+        vary_iv     = .x$vary_iv,
+        vary_vals   = .x$vary_vals,
+        facet_label = .x$facet_label
+    )
+)
+
+vis_survival <- pred_data |>
+    dplyr::filter(!strata %in% c("forcomp_0 = 10", "forcomp_0 = 5")) |>
+    ggplot(aes(x = time, y = estimate,
+               colour = strata, linetype = strata)) +
+    geom_step() +
+    geom_ribbon(
+        aes(ymin = conf.low, ymax = conf.high, fill = strata),
+        alpha = 0.1, colour = NA
+    ) +
+    scale_colour_grey(labels = c(
+        "gov_hired_0 = 0" = "Gov Hired (0)",
+        "gov_hired_0 = 5" = "Gov Hired (5)",
+        "gov_hired_0 = 10" = "Gov Hired (10)",
+        "forcomp_0 = 0" = "Foreign Comp (0)",
+        "domcomp_0 = 0" = "Dom Comp (0)",
+        "domcomp_0 = 5" = "Dom Comp (5)",
+        "domcomp_0 = 10" = "Dom Comp (10)"
+    )) +
+    scale_fill_grey(labels = c(
+        "gov_hired_0 = 0" = "Gov Hired (0)",
+        "gov_hired_0 = 5" = "Gov Hired (5)",
+        "gov_hired_0 = 10" = "Gov Hired (10)",
+        "forcomp_0 = 0" = "Foreign Comp (0)",
+        "domcomp_0 = 0" = "Dom Comp (0)",
+        "domcomp_0 = 5" = "Dom Comp (5)",
+        "domcomp_0 = 10" = "Dom Comp (10)"
+    )) +
+    scale_linetype_discrete(labels = c(
+        "gov_hired_0 = 0" = "Gov Hired (0)",
+        "gov_hired_0 = 5" = "Gov Hired (5)",
+        "gov_hired_0 = 10" = "Gov Hired (10)",
+        "forcomp_0 = 0" = "Foreign Comp (0)",
+        "domcomp_0 = 0" = "Dom Comp (0)",
+        "domcomp_0 = 5" = "Dom Comp (5)",
+        "domcomp_0 = 10" = "Dom Comp (10)"
+    )) +
+    facet_wrap(~ facet, ncol = 3) +
+    labs(
+        x        = "Time",
+        y        = "Survival Probability",
+        colour   = NULL,
+        fill     = NULL,
+        linetype = NULL
+    ) +
+    theme_bw(base_size = 9) +
+    theme(legend.position = "bottom")
+
+vis_survival
+
+ggsave(
+    plot     = vis_survival,
+    filename = here::here("exhibits", "figures", "vis_survival_pscs.pdf"),
+    device   = cairo_pdf,
+    width    = 7,
+    height   = 3.5
+)
+```

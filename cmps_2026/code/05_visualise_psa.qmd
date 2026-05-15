@@ -1,0 +1,872 @@
+---
+title: "Dataset visualisation and summary statistics"
+output: html_document
+editor: source
+date: "`r Sys.time()`"
+---
+
+```{r}
+library(ggplot2)
+```
+
+
+```{r}
+
+df_psa <- readr::read_rds(
+    here::here("data", "original_data", "df_psa_clean.rds")
+)
+
+```
+
+# Other exhibits
+
+## Services and domains
+
+```{r}
+
+df_psa_upset <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::matches("service_")) |>
+    dplyr::filter(!is.na(value) & value > 0) |>
+    dplyr::mutate(
+        name = dplyr::case_when(
+            name == "service_sec_op" ~ "Security operations",
+            name == "service_sec_consult" ~ "Security consulting",
+            name == "service_sec_log" ~ "Security logistics",
+            name == "service_sec_train" ~ "Security training",
+            name == "service_sec_inf" ~ "Security infrastructure",
+            name == "service_mil_log" ~ "Military logistics",
+            name == "service_mil_op" ~ "Military operations",
+            name == "service_mil_inf" ~ "Military infrastructure"
+        )
+    ) |>
+    dplyr::group_by(psa_name) |>
+    dplyr::summarize(x = list(name))
+
+theme_update(aspect.ratio = 1 / 5)
+vis_psa_upset <- df_psa_upset |>
+    ggplot(mapping = aes(x = x)) +
+    geom_bar(fill = "black") +
+    ggupset::scale_x_upset(n_intersections = 20) +
+    labs(x = "Services Provided", y = "Frequency") +
+    theme(
+        aspect.ratio = 1,
+        text = element_text(
+            size = 18,
+            family = "LM Roman 10"
+        )
+    )
+vis_psa_upset
+
+ggsave(
+    plot = vis_psa_upset,
+    filename = here::here("exhibits", "figures", "vis_psa_upset.pdf"),
+    height = 7,
+    width = 7,
+    device = cairo_pdf
+)
+
+```
+
+```{r}
+
+df_psa_upset <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::matches("domain_")) |>
+    dplyr::filter(!is.na(value) & value > 0) |>
+    dplyr::mutate(
+        name = dplyr::case_when(
+            name == "domain_none" ~ "No domain",
+            name == "domain_air" ~ "Air",
+            name == "domain_land" ~ "Land",
+            name == "domain_sea" ~ "Sea",
+            name == "domain_cyber" ~ "Cyber"
+        )
+    ) |>
+    dplyr::group_by(psa_name) |>
+    dplyr::summarize(x = list(name)) |>
+    dplyr::mutate(
+        x = dplyr::case_when(
+            x == 'c("Land", "Land")' ~ list("Land"),
+            TRUE ~ x
+        )
+    )
+
+theme_update(aspect.ratio = 1 / 9)
+vis_psa_upset <- df_psa_upset |>
+    ggplot(mapping = aes(x = x)) +
+    geom_bar(fill = "black") +
+    ggupset::scale_x_upset(n_intersections = 20) +
+    labs(x = "Domains", y = "Frequency") +
+    theme(
+        aspect.ratio = 1,
+        text = element_text(size = 18, family = "LM Roman 10")
+    )
+vis_psa_upset
+
+ggsave(
+    plot = vis_psa_upset,
+    filename = here::here("exhibits", "figures", "vis_psa_upset_domains.pdf"),
+    height = 7,
+    width = 7,
+    device = cairo_pdf
+)
+
+theme_update(aspect.ratio = 1)
+
+```
+
+```{r}
+
+# get a vector that is the current year
+vec_current_year <- format(Sys.Date(), "%Y")
+
+# wrangle data
+df_psa_timeline <- df_psa |>
+    dplyr::mutate(
+        year_end = ifelse(
+            is.na(year_end),
+            vec_current_year,
+            year_end
+        ),
+        year_end = as.numeric(
+            as.character(year_end)
+        )
+    ) |>
+    dplyr::filter(
+        !is.na(year_origin) &
+            !is.na(year_end)
+    ) |>
+    dplyr::rename(
+        start = year_origin,
+        end = year_end,
+        pmc = psa_name
+    )
+
+fxn_text_every_nth <- function(n) {
+    return(function(x) {
+        x[c(TRUE, rep(FALSE, n - 1))]
+    })
+}
+
+# timeline
+vis_psa_timeline <- ggplot() +
+    geom_segment(
+        data = df_psa_timeline,
+        mapping = aes(
+            x = start,
+            xend = end,
+            y = reorder(pmc, -start),
+            yend = pmc
+        ),
+        linetype = 1,
+        color = "black",
+        linewidth = 1
+    ) +
+    scale_y_discrete(breaks = fxn_text_every_nth(n = 25)) +
+    labs(
+        x = "Year",
+        y = ""
+    ) +
+    theme_minimal() +
+    theme(
+        text = element_text(size = 18, family = "LM Roman 10"),
+        legend.position = "none",
+        aspect.ratio = 1
+    )
+
+vis_psa_timeline
+
+# save file
+ggsave(
+    plot = vis_psa_timeline,
+    filename = here::here("exhibits", "figures", "vis_psa_timeline.pdf"),
+    device = cairo_pdf,
+    width = 15,
+    height = 10
+)
+
+
+```
+
+
+```{r}
+
+# calculate mean value
+vec_mean_psa_length <- df_psa_timeline |>
+    dplyr::mutate(length = end - start) |>
+    dplyr::pull(length) |>
+    mean() |>
+    round(2)
+
+# create visualisation
+vis_psa_duration <- df_psa_timeline |>
+    dplyr::mutate(length = end - start) |>
+    ggplot() +
+    geom_histogram(
+        mapping = aes(
+            x = length
+        ),
+        binwidth = 5,
+        fill = "black"
+    ) +
+    geom_vline(
+        xintercept = vec_mean_psa_length,
+        linetype = "dashed"
+    ) +
+    labs(
+        x = "Duration (Years)",
+        y = "Count"
+    ) +
+    theme_bw() +
+    theme(
+        aspect.ratio = 1,
+        text = element_text(size = 18, family = "LM Roman 10")
+    )
+
+vis_psa_duration
+
+ggsave(
+    plot = vis_psa_duration,
+    filename = here::here("exhibits", "figures", "vis_psa_duration.pdf"),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+
+```
+
+```{r}
+
+# split country presence column (wide)
+df_psa_country_presence <- stringr::str_split_fixed(
+    df_psa$country_presence,
+    pattern = "; ",
+    n = Inf
+) |>
+    dplyr::as_tibble()
+
+# create new names
+df_psa_country_presence_colnames <- paste0(
+    "country_presence_",
+    1:ncol(df_psa_country_presence)
+)
+
+# rename columns
+colnames(df_psa_country_presence) <-
+    df_psa_country_presence_colnames
+
+# join with main dataset
+if (is.null(df_psa$country_presence_1) == TRUE) {
+    df_psa <- cbind(df_psa, df_psa_country_presence)
+}
+
+# how many countries do individual PMCs operate in?
+vis_operating_countries <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("country_presence_")) |>
+    dplyr::filter(!value %in% c("", "NA") & !is.na(value)) |>
+    dplyr::group_by(psa_name) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    ggplot() +
+    geom_histogram(
+        mapping = aes(x = count),
+        fill = "black",
+        color = "white",
+        binwidth = 1
+    ) +
+    scale_x_continuous(breaks = c(1:length(df_psa_country_presence))) +
+    labs(x = "Number of Operating Countries", y = "Count") +
+    theme(text = element_text(size = 18, family = "LM Roman 10"))
+vis_operating_countries
+
+ggsave(
+    plot = vis_operating_countries,
+    filename = here::here("exhibits", "figures", "vis_operating_countries.pdf"),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+```
+
+```{r}
+# which countries have the largest number of PMCs
+vis_most_psas <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("country_presence_")) |>
+    dplyr::filter(!value %in% c("", "NA") & !is.na(value)) |>
+    dplyr::group_by(value) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(count >= 20) |>
+    ggplot() +
+    geom_col(
+        mapping = aes(x = reorder(value, -count), y = count),
+        fill = "black"
+    ) +
+    labs(x = "Country", y = "Number of PMCs") +
+    theme(
+        axis.text.x = element_text(
+            angle = 45,
+            hjust = 1,
+            family = "LM Roman 10"
+        )
+    )
+vis_most_psas
+
+ggsave(
+    plot = vis_most_psas,
+    filename = here::here("exhibits", "figures", "vis_most_psas.pdf"),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+```
+
+```{r}
+# which PMCs are operating in most countries?
+vis_psa_operating <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("country_presence_")) |>
+    dplyr::filter(!value %in% c("", "NA") & !is.na(value)) |>
+    dplyr::group_by(psa_name) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(count >= 5) |>
+    ggplot() +
+    geom_col(
+        mapping = aes(x = reorder(psa_name, -count), y = count),
+        fill = "black"
+    ) +
+    scale_y_continuous(breaks = c(0:10)) +
+    labs(x = "PMC Name", y = "Number of Operating Countries") +
+    theme(
+        axis.text.x = element_text(
+            angle = 45,
+            hjust = 1,
+            family = "LM Roman 10"
+        )
+    )
+vis_psa_operating
+
+ggsave(
+    plot = vis_psa_operating,
+    filename = here::here("exhibits", "figures", "vis_psa_operating.pdf"),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+```
+
+```{r}
+# Where do most PMCs come from?
+vis_psa_origin <- df_psa |>
+    dplyr::group_by(country_hq) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(count > 5, !is.na(country_hq), country_hq != "NA") |>
+    ggplot() +
+    geom_col(
+        mapping = aes(x = reorder(country_hq, -count), y = count),
+        fill = "black"
+    ) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = "Country of Origin", y = "Count")
+vis_psa_origin
+
+ggsave(
+    plot = vis_psa_origin,
+    filename = here::here("exhibits", "figures", "vis_psa_origin.pdf"),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+```
+
+```{r}
+# map version
+sf::sf_use_s2(FALSE)
+
+# pull world map shapefile
+df_world_map <- rnaturalearth::ne_countries(
+    scale = "medium",
+    type = "map_units",
+    returnclass = "sf"
+)
+
+# merge psa data with world map
+df_psa_map <- df_psa |>
+    dplyr::group_by(country_hq) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(count != 1, !is.na(country_hq), country_hq != "NA") |>
+    dplyr::mutate(
+        GID_0 = countrycode::countrycode(country_hq, "country.name", "iso3c")
+    )
+
+df_psa_map <-
+    dplyr::right_join(df_psa_map, df_world_map, by = c("GID_0" = "adm0_a3")) |>
+    dplyr::filter(GID_0 != "ATA") |>
+    sf::st_as_sf()
+
+# visualise
+vis_psa_map <- ggplot(data = df_psa_map) +
+    geom_sf(mapping = aes(fill = count)) +
+    scale_fill_gradient(low = "grey80", high = "grey10", na.value = "white") +
+    labs(fill = "Number of PSAs") +
+    theme(
+        aspect.ratio = 1 / 2,
+        axis.text = element_blank(),
+        panel.border = element_blank(),
+        panel.grid = element_blank(),
+        text = element_text(size = 18, family = "LM Roman 10")
+    )
+vis_psa_map
+
+ggsave(
+    plot = vis_psa_map,
+    filename = here::here("exhibits", "figures", "vis_psa_map.pdf"),
+    width = 10,
+    height = 7,
+    device = cairo_pdf
+)
+```
+
+```{r}
+# look at actor flows
+# get centroids for origin and destination countries
+df_locations <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("country_presence_")) |>
+    dplyr::filter(!value %in% c("", "NA") & !is.na(value)) |>
+    dplyr::group_by(country_orig = country_hq, country_dest = value) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::mutate(
+        country_orig_isoc = countrycode::countrycode(
+            country_orig,
+            "country.name",
+            "iso3c"
+        ),
+        country_dest_isoc = countrycode::countrycode(
+            country_dest,
+            "country.name",
+            "iso3c"
+        )
+    ) |>
+    dplyr::ungroup() |>
+    dplyr::filter(!is.na(country_orig)) |>
+    dplyr::distinct(country_orig, country_dest, .keep_all = TRUE)
+
+nrow(df_locations)
+
+df_locations_origin <-
+    dplyr::left_join(
+        df_locations,
+        dplyr::select(df_world_map, adm0_a3, geometry),
+        by = c("country_orig_isoc" = "adm0_a3")
+    ) |>
+    dplyr::mutate(
+        centroid = sf::st_centroid(geometry),
+        orig_lon = sf::st_coordinates(centroid)[, 1],
+        orig_lat = sf::st_coordinates(centroid)[, 2]
+    ) |>
+    dplyr::distinct(country_orig, country_dest, .keep_all = TRUE)
+
+df_locations_dest <-
+    dplyr::left_join(
+        df_locations,
+        dplyr::select(df_world_map, adm0_a3, geometry),
+        by = c("country_dest_isoc" = "adm0_a3")
+    ) |>
+    dplyr::mutate(
+        centroid = sf::st_centroid(geometry),
+        dest_lon = sf::st_coordinates(centroid)[, 1],
+        dest_lat = sf::st_coordinates(centroid)[, 2]
+    ) |>
+    dplyr::distinct(country_orig, country_dest, .keep_all = TRUE)
+
+# merge location centroids together
+df_locations <- df_locations |>
+    dplyr::bind_cols(dplyr::select(df_locations_origin, orig_lon, orig_lat)) |>
+    dplyr::bind_cols(dplyr::select(
+        df_locations_dest,
+        dest_lon,
+        dest_lat,
+        geometry
+    )) |>
+    # jitter for same orig and dest
+    dplyr::mutate(
+        dest_lon = ifelse(dest_lon == orig_lon, dest_lon + 0.01, dest_lon)
+    ) |>
+    dplyr::filter(!is.na(orig_lon), !is.na(dest_lon))
+
+df_locations <- sf::st_as_sf(df_locations)
+
+# we want each line to we shaded the same, e.g.
+# blue = closer to the origin, red = closer to the destination
+# this involves hacking the geom_curve/geom_path functions
+sample_curve <- function(x, y, xend, yend, curvature = 0.4, n = 100) {
+    # replicate the math used by geom_curve
+    dx <- xend - x
+    dy <- yend - y
+    mid <- cbind((x + xend) / 2, (y + yend) / 2)
+    norm <- sqrt(dx^2 + dy^2)
+    offset <- curvature * norm
+
+    # unit vector perpendicular to the segment
+    perp <- cbind(-dy, dx) / norm
+
+    # control point
+    ctrl <- mid + offset * perp
+
+    # counter (colour is based on this)
+    t <- seq(0, 1, length.out = n)
+
+    # quadratic bezier formula
+    bx <- (1 - t)^2 * x + 2 * (1 - t) * t * ctrl[, 1] + t^2 * xend
+    by <- (1 - t)^2 * y + 2 * (1 - t) * t * ctrl[, 2] + t^2 * yend
+
+    # store output
+    tibble::tibble(x = bx, y = by, t = t)
+}
+
+# store curve data
+df_locations_curve <- df_locations |>
+    dplyr::mutate(
+        data = purrr::pmap(
+            list(orig_lon, orig_lat, dest_lon, dest_lat),
+            sample_curve,
+            curvature = 0.3
+        )
+    ) |>
+    tidyr::unnest(data) |>
+    dplyr::filter(country_orig != country_dest) |>
+    dplyr::mutate(id = paste0(country_orig, "-", country_dest))
+
+# plot output
+vis_actor_flows <- ggplot() +
+    geom_sf(data = df_world_map, fill = NA) +
+    geom_point(
+        data = dplyr::filter(df_locations, country_orig == country_dest),
+        mapping = aes(x = orig_lon, y = orig_lat, size = count)
+    ) +
+    geom_path(
+        data = df_locations_curve,
+        mapping = aes(x, y, colour = t, group = id),
+        linewidth = 1,
+        alpha = 0.2
+    ) +
+    scale_colour_gradient(low = "#006CD1", high = "#994F00", guide = "none") +
+    labs(x = "", y = "", size = "Domestic PSAs: ") +
+    theme(aspect.ratio = 1 / 2)
+vis_actor_flows
+
+ggsave(
+    plot = vis_actor_flows,
+    filename = here::here("exhibits", "figures", "vis_actor_flows.pdf"),
+    width = 10,
+    height = 7,
+    device = cairo_pdf
+)
+```
+
+```{r}
+# internally operating psas
+df_psa |>
+    dplyr::mutate(
+        int_op = as.numeric(country_hq == country_presence)
+    ) |>
+    dplyr::group_by(int_op) |>
+    dplyr::summarise(count = dplyr::n())
+```
+
+```{r}
+# relationship between services provided and countries served
+vis_operating_countries_by_services <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("country_presence_")) |>
+    dplyr::filter(!value %in% c("", "NA") & !is.na(value)) |>
+    dplyr::group_by(n_services, value) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(n_services > 0) |>
+    dplyr::group_by(n_services, count) |>
+    dplyr::summarise(count2 = dplyr::n()) |>
+    ggplot() +
+    geom_point(mapping = aes(x = n_services, y = count, size = count2)) +
+    labs(
+        x = "Number of Services Offered by PMC",
+        y = "Number of Operating Countries",
+        size = "Number of Observations"
+    ) +
+    theme(text = element_text(size = 18, family = "LM Roman 10"))
+vis_operating_countries_by_services
+
+ggsave(
+    plot = vis_operating_countries_by_services,
+    filename = here::here(
+        "exhibits",
+        "figures",
+        "vis_operating_countries_by_services.pdf"
+    ),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+```
+
+```{r}
+# relationship between operating domains and countries served
+df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("country_presence_")) |>
+    dplyr::filter(!value %in% c("", "NA") & !is.na(value)) |>
+    dplyr::group_by(n_domains, value) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(!n_domains %in% c(0, -36)) |>
+    dplyr::group_by(n_domains, count) |>
+    dplyr::summarise(count2 = dplyr::n()) |>
+    ggplot() +
+    geom_point(mapping = aes(x = n_domains, y = count, size = count2)) +
+    scale_x_continuous(labels = c(1:3), breaks = c(1:3)) +
+    labs(
+        x = "Number of Operating Domains",
+        y = "Number of Operating Countries",
+        size = "Number of Oservations"
+    )
+```
+
+```{r}
+# Distribution of services provided
+df_psa |>
+    dplyr::group_by(n_services) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(n_services > 0) |>
+    ggplot() +
+    geom_col(mapping = aes(x = n_services, y = count), fill = "black") +
+    scale_x_continuous() +
+    labs(x = "Number of Services Provided", y = "Count")
+```
+
+```{r}
+# distribution of types of services provided
+vis_service_type <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("service_")) |>
+    dplyr::select(name, value) |>
+    dplyr::filter(value >= 0) |>
+    dplyr::group_by(name) |>
+    dplyr::summarise(count = sum(as.numeric(value), na.rm = TRUE)) |>
+    ggplot() +
+    geom_col(
+        mapping = aes(x = reorder(name, -count), y = count),
+        fill = "black"
+    ) +
+    labs(x = "Type of Service", y = "Count") +
+    theme(
+        axis.text.x = element_text(
+            angle = 45,
+            hjust = 1
+        ),
+        text = element_text(family = "LM Roman 10")
+    )
+vis_service_type
+
+ggsave(
+    plot = vis_service_type,
+    filename = here::here(
+        "exhibits",
+        "figures",
+        "vis_service_type.pdf"
+    ),
+    device = cairo_pdf,
+    width = 7,
+    height = 7
+)
+```
+
+```{r}
+# upset
+df_psa_upset <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::matches("service_")) |>
+    dplyr::filter(!is.na(value) & value > 0) |>
+    dplyr::group_by(psa_name) |>
+    dplyr::summarize(x = list(name))
+
+theme_update(aspect.ratio = 1 / 5)
+vis_psa_upset <- df_psa_upset |>
+    ggplot(mapping = aes(x = x)) +
+    geom_bar(fill = "black") +
+    ggupset::scale_x_upset(n_intersections = 20) +
+    labs(x = "Services Provided", y = "Frequency") +
+    theme(
+        aspect.ratio = 1,
+        text = element_text(
+            size = 18,
+            family = "LM Roman 10"
+        )
+    )
+vis_psa_upset
+
+ggsave(
+    plot = vis_psa_upset,
+    filename = here::here("exhibits", "figures", "vis_psa_upset.pdf"),
+    height = 7,
+    width = 7,
+    device = cairo_pdf
+)
+
+theme_update(aspect.ratio = 1)
+```
+
+```{r}
+# Distribution of domains
+df_psa |>
+    dplyr::group_by(n_domains) |>
+    dplyr::summarise(count = dplyr::n()) |>
+    dplyr::filter(n_domains > 0) |>
+    ggplot() +
+    geom_col(mapping = aes(x = n_domains, y = count), fill = "black") +
+    labs(x = "Number of Domains", y = "Count")
+
+df_psa |>
+    tidyr::pivot_longer(cols = dplyr::starts_with("domain")) |>
+    dplyr::filter(value >= 0) |>
+    dplyr::group_by(name) |>
+    dplyr::summarise(count = sum(as.numeric(value), na.rm = TRUE)) |>
+    ggplot() +
+    geom_col(
+        mapping = aes(x = reorder(name, -count), y = count),
+        fill = "black"
+    ) +
+    scale_x_discrete(
+        labels = c(
+            "domain_air" = "Air",
+            "domain_land" = "Land",
+            "domain_sea" = "Sea",
+            "domain_cyber" = "Cyber"
+        )
+    ) +
+    labs(x = "Domain", y = "Count")
+```
+
+```{r}
+# upset
+df_psa_upset <- df_psa |>
+    tidyr::pivot_longer(cols = dplyr::matches("domain_")) |>
+    dplyr::filter(!is.na(value) & value > 0) |>
+    dplyr::mutate(
+        name = dplyr::case_when(
+            name == "domain_air" ~ "Air",
+            name == "domain_land" ~ "Land",
+            name == "domain_sea" ~ "Sea",
+            name == "domain_cyber" ~ "Cyber",
+            name == "domain_none" ~ "None"
+        )
+    ) |>
+    dplyr::group_by(psa_name) |>
+    dplyr::summarize(x = list(name)) |>
+    dplyr::mutate(
+        x = dplyr::case_when(
+            x == 'c("Land", "Land")' ~ list("Land"),
+            TRUE ~ x
+        )
+    )
+
+theme_update(aspect.ratio = 1 / 7)
+vis_psa_upset <- df_psa_upset |>
+    ggplot(mapping = aes(x = x)) +
+    geom_bar(fill = "black") +
+    ggupset::scale_x_upset(n_intersections = 20) +
+    labs(x = "Domains", y = "Frequency") +
+    theme(
+        aspect.ratio = 1,
+        text = element_text(size = 18, family = "LM Roman 10")
+    )
+vis_psa_upset
+
+ggsave(
+    plot = vis_psa_upset,
+    filename = here::here("exhibits", "figures", "vis_psa_upset_domains.pdf"),
+    height = 7,
+    width = 7,
+    device = cairo_pdf
+)
+
+theme_update(aspect.ratio = 1)
+```
+
+```{r}
+# cases where there are more domains than services
+sum(df_psa$n_domains > df_psa$n_services, na.rm = TRUE)
+sum(df_psa$n_domains >= df_psa$n_services, na.rm = TRUE)
+
+sum(df_psa$n_domains < df_psa$n_services, na.rm = TRUE)
+sum(df_psa$n_domains <= df_psa$n_services, na.rm = TRUE)
+
+sum(df_psa$n_domains == df_psa$n_services, na.rm = TRUE)
+
+df_psa$psa_name[df_psa$n_domains > df_psa$n_services]
+
+dplyr::filter(
+    df_psa,
+    psa_name %in%
+        df_psa$psa_name[
+            df_psa$n_domains > df_psa$n_services
+        ]
+) |>
+    dplyr::select(where(is.numeric)) |>
+    dplyr::summarise(
+        dplyr::across(
+            dplyr::everything(),
+            ~ mean(.x, na.rm = TRUE)
+        )
+    ) |>
+    t()
+```
+
+```{r}
+
+# number of new psas in the last 15 years
+vis_new_psas <- df_psa |>
+    dplyr::group_by(year_origin) |>
+    dplyr::summarize(count = dplyr::n()) |>
+    dplyr::filter(year_origin >= max(year_origin, na.rm = TRUE) - 15) |>
+    ggplot(mapping = aes(x = year_origin, y = count)) +
+    geom_line() +
+    scale_color_grey() +
+    labs(x = "Year of Origin", y = "Frequency")
+vis_new_psas
+
+ggsave(
+    plot = vis_new_psas,
+    filename = here::here("exhibits", "figures", "vis_new_psas.pdf"),
+    device = cairo_pdf,
+    height = 7,
+    width = 7
+)
+
+```
+
+```{r}
+# coverage of pmc/psc across different datasets/papers
+df_psa <- df_psa |>
+    dplyr::mutate(
+        cluster_basic = dplyr::if_else(
+            n_services == 1 & n_domains == 1,
+            0,
+            1
+        )
+    )
+
+dataset_cluster_coverage <-
+    list(
+        "CMA" = table(df_psa$cluster_basic[df_psa$cat_petersohn == "cma"]),
+        "AR" = table(df_psa$cluster_basic[df_psa$cat_ar == "pmc"]),
+        "Avant_Neu" = table(df_psa$cluster_basic[
+            df_psa$cat_avant_neu == "pmc"
+        ]),
+        "McFate" = table(df_psa$cluster_basic[df_psa$cat_mcfate == "pmc"]),
+        "Singer" = table(df_psa$cluster_basic[df_psa$cat_singer == "pmc"]),
+        "Avant" = table(df_psa$cluster_basic[df_psa$cat_avant == "psc"])
+    )
+
+dataset_cluster_coverage[["CMA"]]
+dataset_cluster_coverage[["AR"]]
+dataset_cluster_coverage[["Avant_Neu"]]
+dataset_cluster_coverage[["McFate"]]
+dataset_cluster_coverage[["Singer"]]
+dataset_cluster_coverage[["Avant"]]
+
+readr::write_rds(
+    dataset_cluster_coverage,
+    here::here("data", "original_data", "dataset_cluster_coverage.rds")
+)
+
+```

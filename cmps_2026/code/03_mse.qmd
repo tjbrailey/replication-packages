@@ -1,0 +1,202 @@
+---
+title: "Multiple systems estimation"
+output: html_document
+editor: source
+date: "`r Sys.time()`"
+---
+
+```{r}
+library(ggplot2)
+
+theme_set(
+    theme_minimal()
+)
+```
+
+# Read data
+
+```{r}
+# read in data
+df_pmsc <- readr::read_rds(here::here(
+    "data",
+    "original_data",
+    "df_psa_clean.rds"
+))
+```
+
+```{r}
+# prepare mse dataset
+all_patterns <- expand.grid(rep(list(0:1), 4))
+colnames(all_patterns) <- c("A", "B", "C", "D")
+
+df_mse <- df_pmsc |>
+    dplyr::select(
+        dplyr::starts_with("cat_"),
+        -cat_carey,
+    ) |>
+    dplyr::mutate(dplyr::across(
+        dplyr::everything(),
+        ~ ifelse(is.na(.x), 0, 1)
+    )) |>
+    dplyr::mutate(
+        cat_other = as.numeric(cat_singer + cat_avant + cat_mcfate > 0)
+    ) |>
+    dplyr::select(-cat_singer, -cat_avant, -cat_mcfate) |>
+    dplyr::group_by(dplyr::across(dplyr::everything())) |>
+    dplyr::summarise(Freq = dplyr::n(), .groups = "drop") |>
+    dplyr::arrange(
+        dplyr::desc(cat_petersohn),
+        dplyr::desc(cat_ar),
+        dplyr::desc(cat_avant_neu),
+        dplyr::desc(cat_other)
+    ) |>
+    dplyr::rename(
+        A = cat_petersohn,
+        B = cat_ar,
+        C = cat_avant_neu,
+        D = cat_other
+    )
+df_mse
+
+df_mse <- all_patterns |>
+    dplyr::left_join(df_mse) |>
+    dplyr::mutate(
+        Freq = ifelse(is.na(Freq), 0, Freq),
+        Freq = ifelse(A == 0 & B == 0 & C == 0 & D == 0, NA, Freq)
+    )
+```
+
+```{r}
+result <- Rcapture::closedpMS.t(df_mse, dfreq = TRUE, h = "Poisson")
+print(result)
+
+models <- as.data.frame(result$results)
+models <- models[order(models$BIC), ]
+```
+
+```{r}
+library(dga) # need to load to get the graphs4 data
+data(graphs4)
+
+# initiate outcome variable
+Y <- df_mse$Freq
+Y[1] <- 0
+
+# the dataframe must be sorted by the A, B, C, D columns so that this array is shaped properly
+Y <- array(Y, dim = c(2, 2, 2, 2))
+
+# nmissing is a sequence from 1 to twice the number of observed values.
+Nmissing <- 1:(2 * sum(Y))
+num.lists <- 4
+
+# this is the shape of the prior distribution
+delta <- 1 / (2^num.lists)
+
+# specify weights
+weights <- dga::bma.cr(Y, Nmissing, delta, graphs4)
+
+# plot output
+dga::plotPosteriorN(
+    weights = weights,
+    N = (Nmissing + sum(Y))
+)
+
+# obtain posterior distribution
+post_probs <- apply(weights, 2, sum)
+
+# sample from posterior distribution
+set.seed(1)
+m0s_sample_from_post <- sample(
+    Nmissing,
+    size = 1000,
+    replace = TRUE,
+    prob = post_probs
+)
+nhat_sample_from_post <- m0s_sample_from_post + sum(Y)
+```
+
+```{r}
+# plot output
+vis_mse_prob <- ggplot(mapping = aes(x = nhat_sample_from_post)) +
+    geom_histogram(fill = "grey80", color = "black") +
+    labs(
+        x = latex2exp::TeX("$\\hat{N}$ Sample From Posterior Distribution"),
+        y = "Frequency"
+    ) +
+    theme(text = element_text(size = 18, family = "LM Roman 10"))
+vis_mse_prob
+
+ggsave(
+    plot = vis_mse_prob,
+    filename = here::here("exhibits", "figures", "vis_mse_prob.pdf"),
+    width = 7,
+    height = 7,
+    device = cairo_pdf
+)
+```
+
+```{r}
+# look at confidence intervals
+qs_analytic <- quantile(nhat_sample_from_post, c(0.025, 0.5, 0.975))
+qs_analytic
+
+# save
+readr::write_rds(
+    qs_analytic,
+    here::here("data", "original_data", "mse_values.rds")
+)
+```
+
+```{r}
+# reformat data to work with LCMCR package
+df_mse <- dplyr::mutate(
+    df_mse,
+    A = as.factor(A),
+    B = as.factor(B),
+    C = as.factor(C),
+    D = as.factor(D)
+)
+
+# save as a data frame
+readr::write_rds(
+    df_mse,
+    here::here("data", "original_data", "df_mse.rds")
+)
+
+# drop the 0,0,0,0,NA row
+# convert from tibble to data.frame
+df_mse_lcmcr <- dplyr::filter(df_mse, !(A == 0 & B == 0 & C == 0 & D == 0)) |>
+    as.data.frame()
+
+sampler <- LCMCR::lcmCR(captures = df_mse_lcmcr, tabular = TRUE, seed = 1)
+
+# run simulation
+N <- LCMCR::lcmCR_PostSampl(
+    sampler,
+    burnin = 10000,
+    samples = 1000,
+    thinning = 100
+)
+```
+
+```{r}
+# plot output
+vis_mse_sample <- ggplot(mapping = aes(x = N)) +
+    geom_histogram(fill = "grey80", color = "black") +
+    labs(x = "", y = "Frequency") +
+    theme(text = element_text(size = 18, family = "LM Roman 10"))
+vis_mse_sample
+
+ggsave(
+    plot = vis_mse_sample,
+    filename = here::here("exhibits", "figures", "vis_mse_sample.pdf"),
+    width = 7,
+    height = 7,
+    device = cairo_pdf
+)
+```
+
+```{r}
+qs_sim <- round(quantile(N, c(0.025, 0.5, 0.975)))
+qs_sim
+```

@@ -1,0 +1,56 @@
+---
+title: "Clean existing datasets"
+output: html_document
+editor: source
+date: "`r Sys.time()`"
+---
+
+# Clean CMAD/AR replication data
+
+Reads `Petersohn_et.al_CMAD_A&R.xlsx` and produces
+`data/ready_for_analysis/df_cma_ar.rds`, which is the conflict-level panel
+dataset used by `04_reanalysis.qmd`.
+
+```{r}
+df_cma2 <-
+    readxl::read_xlsx(
+        here::here("data", "existing_data", "Petersohn_et.al_CMAD_A&R.xlsx")
+    )
+
+table(df_cma2$EthnicWar)
+
+# cases coded 0.5 recoded to 1
+df_cma2$EthnicWar <-
+    ifelse(df_cma2$EthnicWar == 0.5, 1, df_cma2$EthnicWar)
+
+table(df_cma2$IntensityLevel)
+
+# Cambodia (intensity = 3) dropped downstream due to missing GDP; recode to 2
+df_cma2$IntensityLevel <-
+    ifelse(df_cma2$IntensityLevel == 3, 2, df_cma2$IntensityLevel)
+
+table(df_cma2$Polity)
+table(df_cma2$SupReb)
+table(df_cma2$SupGov)
+table(df_cma2$GovAll)
+table(df_cma2$OppAll)
+table(df_cma2$GovMerc)
+table(df_cma2$OppMerc)
+table(df_cma2$Comp)
+table(df_cma2$ForComp)
+table(df_cma2$DomComp)
+
+# natural log transformations
+df_cma2$lnGDPCapita <- log(df_cma2$GDPCapita)
+df_cma2$lnGDPCapita <- ifelse(is.infinite(df_cma2$lnGDPCapita), NA, df_cma2$lnGDPCapita)
+df_cma2$lnPop       <- log(df_cma2$Pop)
+
+readr::write_rds(
+    df_cma2,
+    here::here("data", "ready_for_analysis", "df_cma_ar.rds")
+)
+```
+
+```{r}
+sessionInfo()
+```
